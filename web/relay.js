@@ -1,0 +1,253 @@
+'use strict';
+
+const el = id => document.getElementById(id);
+const ui = {
+  list: el('sessions'), title: el('session-title'), model: el('model'),
+  empty: el('empty'), turns: el('turns'), prompt: el('prompt'), send: el('send'),
+  status: el('status'), onlyPrompt: el('only-prompt'), confirm: el('confirm')
+};
+let current = null;
+let registry = {};
+let busy = false;
+let poll = null;
+let requestIdentity = null;
+
+async function api(path, body) {
+  const response = await fetch(path, body === undefined ? {} : {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+  });
+  const result = await response.json();
+  if (!response.ok) throw Object.assign(new Error(result.error), {details: result});
+  return result;
+}
+
+function status(message = '', error = false) {
+  ui.status.textContent = message;
+  ui.status.toggleAttribute('data-error', error);
+}
+
+function latest() {
+  return current?.turns.at(-1);
+}
+
+function controls() {
+  const blocked = ['pending', 'failed'].includes(latest()?.state);
+  const ready = Object.keys(registry).length > 0;
+  ui.model.disabled = busy || !ready;
+  ui.prompt.disabled = !ready || busy || blocked;
+  ui.onlyPrompt.disabled = ui.prompt.disabled;
+  ui.send.disabled = ui.prompt.disabled;
+  el('new').disabled = busy || !ready;
+  el('simulate').disabled = busy || !ready;
+  el('example').disabled = ui.prompt.disabled;
+}
+
+async function action(callback) {
+  if (busy) return;
+  busy = true;
+  controls();
+  status();
+  try {
+    await callback();
+  } catch (error) {
+    status(error.details ? error.message : '暂时无法连接本地工作台。请刷新后查看请求状态。', true);
+  } finally {
+    busy = false;
+    controls();
+  }
+}
+
+async function listSessions() {
+  const sessions = await api('/api/sessions');
+  ui.list.replaceChildren();
+  for (const session of sessions) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'session-link';
+    button.textContent = session.title;
+    if (session.id === current?.id) button.setAttribute('aria-current', 'true');
+    button.addEventListener('click', () => action(async () => {
+      await selectSession(session.id);
+      ui.model.value = latest() && registry[latest().model].available ? latest().model : 'demo';
+      highlight(session.id);
+    }));
+    button.dataset.id = session.id;
+    ui.list.append(button);
+  }
+  return sessions;
+}
+
+function highlight(id) {
+  for (const button of ui.list.children) {
+    if (button.dataset.id === id) button.setAttribute('aria-current', 'true');
+    else button.removeAttribute('aria-current');
+  }
+}
+
+function paragraph(className, text) {
+  const p = document.createElement('p');
+  p.className = className;
+  p.textContent = text;
+  return p;
+}
+
+function render() {
+  ui.title.textContent = current.title;
+  ui.empty.hidden = current.turns.length > 0;
+  ui.turns.replaceChildren();
+  for (const turn of current.turns) {
+    const article = document.createElement('article');
+    article.append(paragraph('speaker', '你'), paragraph('words', turn.prompt));
+    const model = registry[turn.model];
+    const who = paragraph('speaker', model.provider);
+    const label = document.createElement('span');
+    label.textContent = model.name;
+    who.append(label);
+    article.append(who);
+    if (turn.state === 'done') article.append(paragraph('words', turn.reply));
+    if (turn.state === 'pending') article.append(paragraph('words', '正在等待回复…'));
+    if (turn.state === 'skipped') article.append(paragraph('words', '已跳过。这条消息会留在本地记录中。'));
+    if (turn.state === 'failed') {
+      const recovery = document.createElement('div');
+      recovery.className = 'recovery';
+      recovery.append(paragraph('', turn.error));
+      for (const [command, title] of [['retry', '重试'], ['skip', '跳过']]) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = title;
+        button.addEventListener('click', () => action(() => recover(turn, command)));
+        recovery.append(button);
+      }
+      article.append(recovery);
+    }
+    ui.turns.append(article);
+  }
+  controls();
+}
+
+async function selectSession(id) {
+  clearTimeout(poll);
+  current = await api(`/api/sessions/${id}`);
+  localStorage.setItem('relay-session', id);
+  render();
+  if (latest()?.state === 'pending') poll = setTimeout(() => pollSession(id), 800);
+}
+
+async function pollSession(id) {
+  if (current?.id !== id) return;
+  try {
+    const next = await api(`/api/sessions/${id}`);
+    if (current?.id !== id) return;
+    const previousState = latest()?.state;
+    current = next;
+    if (latest()?.state === 'pending') poll = setTimeout(() => pollSession(id), 800);
+    else {
+      render();
+      if (previousState === 'pending') status(latest()?.state === 'done' ? '已收到回复。' : '请处理未完成的请求。');
+    }
+  } catch {
+    status('暂时无法读取请求状态，稍后自动刷新。', true);
+    if (current?.id === id) poll = setTimeout(() => pollSession(id), 2000);
+  }
+}
+
+async function createSession() {
+  const session = await api('/api/sessions', {});
+  ui.prompt.value = '';
+  ui.onlyPrompt.checked = false;
+  await selectSession(session.id);
+  await listSessions();
+}
+
+function confirmAction(title, explanation, button, shareChoices = false) {
+  el('confirm-title').textContent = title;
+  el('confirm-copy').textContent = explanation;
+  el('confirm-send').textContent = button;
+  el('without-history').hidden = !shareChoices;
+  ui.confirm.returnValue = 'cancel';
+  ui.confirm.showModal();
+  return new Promise(resolve => ui.confirm.addEventListener('close', () => resolve(ui.confirm.returnValue), {once: true}));
+}
+
+async function submit(simulate = false) {
+  const prompt = ui.prompt.value.trim();
+  if (!prompt) { status('请先输入问题。', true); return; }
+  if (!current) {
+    await createSession();
+    ui.prompt.value = prompt;
+  }
+  const session = current;
+  const fingerprint = JSON.stringify([session.id, session.revision, ui.model.value, prompt, simulate, ui.onlyPrompt.checked]);
+  if (requestIdentity?.fingerprint !== fingerprint) requestIdentity = {fingerprint, id: crypto.randomUUID()};
+  const body = {
+    request_id: requestIdentity.id, revision: session.revision, model: ui.model.value, prompt,
+    context: ui.onlyPrompt.checked ? 'prompt' : 'recent', simulate_interruption: simulate
+  };
+  const path = `/api/sessions/${session.id}/turns`;
+  try {
+    await api(path, body);
+  } catch (error) {
+    if (!error.details?.confirm_history_required) {
+      if (error.details) await selectSession(session.id);
+      throw error;
+    }
+    const model = registry[body.model];
+    const answer = await confirmAction(
+      `是否向 ${model.provider} 共享历史？`,
+      `历史中有其他模型或本地演示生成的记录。选择共享后，最近 ${error.details.count} 轮完整问答和本条消息会发送给 ${model.provider}。`,
+      '共享并发送', true
+    );
+    if (answer === 'cancel') return;
+    await api(path, {...body, context: answer === 'prompt' ? 'prompt' : 'recent', confirm_history: answer === 'confirm'});
+  }
+  requestIdentity = null;
+  ui.prompt.value = '';
+  await selectSession(session.id);
+  await listSessions();
+}
+
+async function recover(turn, command) {
+  const session = current;
+  if (command === 'retry' && turn.model !== 'demo') {
+    const {provider} = registry[turn.model];
+    const answer = await confirmAction('重新发送这条请求？', `Relay 会重新发送相同的内容给 ${provider}。上次请求可能已计费。`, '确认重试');
+    if (answer !== 'confirm') return;
+  }
+  await api(`/api/sessions/${session.id}/turns/${turn.id}/${command}`, {attempt: turn.attempt, confirm_retry: true});
+  await selectSession(session.id);
+}
+
+el('new').addEventListener('click', () => action(createSession));
+el('example').addEventListener('click', () => {
+  ui.prompt.value = '帮我把一次周末旅行拆成准备、出发、返程三个步骤。';
+  ui.prompt.focus();
+});
+el('simulate').addEventListener('click', () => action(async () => {
+  ui.model.value = 'demo';
+  ui.prompt.value = '从这里继续我的计划。';
+  await submit(true);
+}));
+el('composer').addEventListener('submit', event => {
+  event.preventDefault();
+  action(() => submit());
+});
+
+action(async () => {
+  const {models} = await api('/api/models');
+  registry = Object.fromEntries(models.map(model => [model.id, model]));
+  for (const model of models) {
+    const option = document.createElement('option');
+    option.value = model.id;
+    option.textContent = model.id === 'demo' ? model.provider : `${model.provider} · ${model.name}${model.available ? '' : '（缺少密钥）'}`;
+    option.disabled = !model.available;
+    ui.model.append(option);
+  }
+  const sessions = await listSessions();
+  const previous = localStorage.getItem('relay-session');
+  const session = sessions.find(item => item.id === previous) || sessions[0];
+  if (session) {
+    await selectSession(session.id);
+    highlight(session.id);
+    if (latest() && registry[latest().model].available) ui.model.value = latest().model;
+  }
+});

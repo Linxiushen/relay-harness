@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay · 对话工作台</title>
+<link rel="stylesheet" href="/relay.css">
+<script src="/relay.js" defer></script>
+<body>
+  <aside aria-label="会话列表">
+    <a class="brand" href="/" aria-label="Relay 首页"><span class="brand-mark" aria-hidden="true">R</span><span>Relay</span></a>
+    <button id="new" type="button" class="new">＋ 新会话</button>
+    <h2 class="aside-title">本地会话</h2>
+    <nav id="sessions" aria-label="本地会话"></nav>
+  </aside>
+  <main>
+    <header class="toolbar">
+      <h1 id="session-title">对话工作台</h1>
+      <label class="model-control"><span>模型</span><select id="model" aria-label="选择模型" disabled></select></label>
+    </header>
+    <div class="desk">
+      <section id="conversation" aria-label="对话" tabindex="0">
+        <div class="empty" id="empty">
+          <p class="eyebrow">本地工作台</p>
+          <h2>从一个问题开始。</h2>
+          <p>对话保存在这台设备。需要换模型时，可以选择带上最近的记录，或者只发这一条。</p>
+          <div class="suggestions">
+            <button id="example" type="button">试一个问题</button>
+            <button id="simulate" type="button">演示中断与重试</button>
+          </div>
+        </div>
+        <div id="turns"></div>
+      </section>
+      <section class="compose" aria-label="输入消息">
+        <p id="status" role="status"></p>
+        <form id="composer">
+          <label class="visually-hidden" for="prompt">问题</label>
+          <textarea id="prompt" required maxlength="4000" rows="3" placeholder="输入你的问题…" disabled></textarea>
+          <footer>
+            <label class="context-control"><input id="only-prompt" type="checkbox"> 只发送本条消息</label>
+            <button id="send" type="submit" class="primary" disabled>发送</button>
+          </footer>
+        </form>
+      </section>
+    </div>
+  </main>
+  <dialog id="confirm" aria-labelledby="confirm-title">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-copy"></p>
+      <footer>
+        <button value="cancel">取消</button>
+        <button id="without-history" value="prompt">仅发本条</button>
+        <button id="confirm-send" class="primary" value="confirm"></button>
+      </footer>
+    </form>
+  </dialog>
+</body>
+</html>
