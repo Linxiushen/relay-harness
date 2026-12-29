@@ -10,6 +10,7 @@ let current = null;
 let registry = {};
 let busy = false;
 let poll = null;
+let pollEpoch = 0;
 let requestIdentity = null;
 
 async function api(path, body) {
@@ -126,28 +127,48 @@ function render() {
 }
 
 async function selectSession(id) {
+  ++pollEpoch;
   clearTimeout(poll);
-  current = await api(`/api/sessions/${id}`);
+  try {
+    current = await api(`/api/sessions/${id}`);
+  } catch (error) {
+    if (latest()?.state === 'pending') schedulePoll();
+    throw error;
+  }
   localStorage.setItem('relay-session', id);
   render();
-  if (latest()?.state === 'pending') poll = setTimeout(() => pollSession(id), 800);
+  if (latest()?.state === 'pending') schedulePoll();
 }
 
-async function pollSession(id) {
-  if (current?.id !== id) return;
+function schedulePoll(delay = 800) {
+  const id = current.id;
+  const epoch = pollEpoch;
+  poll = setTimeout(() => pollSession(id, epoch), delay);
+}
+
+async function pollSession(id, epoch = pollEpoch) {
+  const turn = latest();
+  if (epoch !== pollEpoch || current?.id !== id || turn?.state !== 'pending') return;
+  const path = `/api/sessions/${id}`;
   try {
-    const next = await api(`/api/sessions/${id}`);
-    if (current?.id !== id) return;
-    const previousState = latest()?.state;
-    current = next;
-    if (latest()?.state === 'pending') poll = setTimeout(() => pollSession(id), 800);
-    else {
-      render();
-      if (previousState === 'pending') status(latest()?.state === 'done' ? '已收到回复。' : '请处理未完成的请求。');
+    const last = await api(`${path}/status`);
+    if (epoch !== pollEpoch) return;
+    if (last?.id === turn.id && last.attempt === turn.attempt && last.state === 'pending') {
+      schedulePoll();
+      return;
     }
+    const next = await api(path);
+    if (epoch !== pollEpoch) return;
+    current = next;
+    render();
+    status();
+    if (latest()?.state === 'pending') schedulePoll();
+    else if (latest()?.state === 'done') status('已收到回复。');
+    else if (latest()?.state === 'failed') status('请处理未完成的请求。');
   } catch {
+    if (epoch !== pollEpoch) return;
     status('暂时无法读取请求状态，稍后自动刷新。', true);
-    if (current?.id === id) poll = setTimeout(() => pollSession(id), 2000);
+    schedulePoll(2000);
   }
 }
 
