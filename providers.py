@@ -10,6 +10,10 @@ from urllib.request import HTTPRedirectHandler, Request, build_opener
 class ProviderError(Exception):
     """An error with a message suitable for the person operating Relay."""
 
+    def __init__(self, message, *, partial_reply=None):
+        super().__init__(message)
+        self.partial_reply = partial_reply
+
 
 @dataclass(frozen=True)
 class Model:
@@ -76,6 +80,8 @@ def call(model_id, messages, attempt, *, simulate_interruption=False):
         raise ProviderError(f"{model.provider} 未返回可读取的文本回复。") from None
     if not isinstance(reply, str) or not reply.strip():
         raise ProviderError(f"{model.provider} 未返回正文。")
+    if choice.get("finish_reason") == "length":
+        raise ProviderError(f"{model.provider} 的回复已达到长度上限。可以重试或跳过这条请求。", partial_reply=reply)
     if choice.get("finish_reason") != "stop":
         raise ProviderError(f"{model.provider} 未完成文本回复。可以重试或跳过这条请求。")
     return reply.strip()
