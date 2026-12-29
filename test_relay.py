@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -94,6 +94,54 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((done["id"], done["attempt"]), (failed["id"], 2))
         self.assertEqual([attempt for _, _, attempt in self.calls], [1, 2])
         self.assertEqual(request(self.base, retry, {"attempt": 1})[0], 409)
+
+    def test_replay_and_conflict_when_all_workers_are_busy(self):
+        completed = self.turn("original")
+        done = request(self.base, self.path + "/turns", completed)
+        self.assertEqual(done[0], 202)
+        self.wait_state("done")
+
+        release = Event()
+        original_call = self.http.relay.call
+
+        def hold(*args, **kwargs):
+            if not release.wait(15):
+                raise RuntimeError("test worker timed out")
+            return original_call(*args, **kwargs)
+
+        active = []
+        self.http.relay.call = hold
+        try:
+            for index in range(4):
+                status, session = request(self.base, "/api/sessions", {})
+                self.assertEqual(status, 201)
+                path = f"/api/sessions/{session['id']}"
+                payload = self.turn("pending")
+                if index == 3:
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        result, repeat = executor.map(lambda _: request(self.base, path + "/turns", payload), range(2))
+                    self.assertEqual(repeat, result)
+                else:
+                    result = request(self.base, path + "/turns", payload)
+                self.assertEqual(result[0], 202)
+                active.append((path, payload, result))
+
+            path, pending, accepted = active[0]
+            self.assertEqual(request(self.base, path + "/turns", pending), accepted)
+            self.assertEqual(request(self.base, self.path + "/turns", completed), done)
+            self.assertEqual(request(self.base, path + "/turns", {**pending, "prompt": "changed"})[0], 409)
+            new_turn = self.turn("new", done[1]["id"])
+            reply = request(self.base, self.path + "/turns", new_turn)
+            self.assertEqual(reply[0], 503)
+            self.assertEqual(len(request(self.base, self.path)[1]["turns"]), 1)
+        finally:
+            release.set()
+            for path, _, _ in active:
+                wait_until(lambda: request(self.base, path)[1]["turns"][0]["state"] == "done")
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(request(self.base, self.path + "/turns", new_turn)[0], 202)
+        self.wait_state("done")
+        self.assertEqual(len(self.calls), 6)
 
     def test_cross_provider_sending_requires_current_explicit_consent(self):
         request(self.base, self.path + "/turns", self.turn("本地内容"))
