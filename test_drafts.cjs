@@ -8,7 +8,7 @@ function element() {
   return {
     value: '', checked: false, children: [],
     addEventListener(name, listener) { this[name] = listener; },
-    setAttribute() {}, removeAttribute() {}, toggleAttribute() {},
+    setAttribute() {}, removeAttribute() {}, toggleAttribute() {}, showModal() {},
     replaceChildren() { this.children = []; },
     append(...items) { this.children.push(...items); }, dataset: {}
   };
@@ -24,6 +24,8 @@ async function workspace(ids = ['a', 'b']) {
   const turns = Object.fromEntries(ids.map(id => [id, []]));
   let next = 0;
   const sent = [];
+  const lostAck = new Set();
+  const replies = [];
   const fail = new Set();
   const fetch = async (path, opts) => {
     let result;
@@ -40,7 +42,13 @@ async function workspace(ids = ['a', 'b']) {
       if (command === 'turns') {
         const body = JSON.parse(opts.body);
         sent.push({id, body});
-        turns[id].push({id: 1, model: body.model, prompt: body.prompt, state: 'done', reply: 'ok'});
+        const rejected = replies.shift();
+        if (rejected) return {ok: false, status: rejected.status, json: async () => rejected};
+        if (!turns[id].some(t => t.request_id === body.request_id)) {
+          turns[id].push({id: turns[id].length + 1, request_id: body.request_id,
+            model: body.model, prompt: body.prompt, state: 'done', reply: 'ok'});
+        }
+        if (lostAck.delete(id)) throw new Error('response lost');
       }
       result = {id, title: id, turns: turns[id], revision: turns[id].length};
     }
@@ -52,7 +60,8 @@ async function workspace(ids = ['a', 'b']) {
     localStorage: {getItem() {}, setItem() {}}, clearTimeout() {}, setTimeout() {}
   });
   await settle();
-  return {get, sent, fail, select: id => get('sessions').children.find(b => b.dataset.id === id).click(),
+  return {get, sent, fail, lostAck, replies, select: id => get('sessions').children.find(b => b.dataset.id === id).click(),
+    async choose(answer) { const dialog = get('confirm'); dialog.returnValue = answer; dialog.close(); await settle(); },
     async send() { get('composer').submit({preventDefault() {}}); await settle(); }};
 }
 
@@ -81,6 +90,39 @@ test('opening another conversation restores its own text, model and context choi
   await w.select('a');
   await w.select('b');
   assert.equal(w.get('prompt').value, '');
+});
+
+test('a lost history-choice acknowledgement can be retried after the server was busy', async () => {
+  const w = await workspace();
+  w.get('prompt').value = 'Use this message only';
+  w.get('model').value = 'kimi';
+  w.replies.push({status: 409, confirm_history_required: true, count: 1});
+  await w.send();
+  w.lostAck.add('a');
+  await w.choose('prompt');
+  const accepted = w.sent[1].body;
+  assert.equal(accepted.context, 'prompt');
+  assert.equal(accepted.confirm_history, false);
+  await w.select('b');
+  await w.select('a');
+  w.replies.push({status: 503, error: 'busy'});
+  await w.send();
+  await w.send();
+  assert.deepEqual(w.sent.slice(2).map(s => s.body), [accepted, accepted]);
+  assert.equal(w.get('prompt').value, '');
+});
+
+test('a stale revision after history confirmation allows a fresh send', async () => {
+  const w = await workspace();
+  w.get('prompt').value = 'Retry after reviewing history';
+  w.get('model').value = 'kimi';
+  w.replies.push({status: 409, confirm_history_required: true, count: 1}, {status: 409, error: 'stale revision'});
+  await w.send();
+  await w.choose('confirm');
+  assert.equal(w.get('prompt').value, 'Retry after reviewing history');
+  await w.send();
+  assert.notEqual(w.sent[2].body.request_id, w.sent[1].body.request_id);
+  assert.equal(w.sent[2].body.confirm_history, undefined);
 });
 
 test('creating a conversation leaves the old draft available on return', async () => {
@@ -117,4 +159,20 @@ test('sending the first prompt keeps the model and context chosen before session
   assert.equal(w.sent.length, 1);
   assert.equal(w.sent[0].body.model, 'minimax');
   assert.equal(w.sent[0].body.context, 'prompt');
+});
+
+test('a draft with a lost acknowledgement replays its original request after switching conversations', async () => {
+  const w = await workspace();
+  w.get('prompt').value = 'Check my order';
+  w.get('model').value = 'kimi';
+  w.lostAck.add('a');
+  await w.send();
+  await w.select('b');
+  w.get('prompt').value = 'Different question';
+  await w.send();
+  await w.select('a');
+  await w.send();
+  assert.deepEqual(w.sent.map(s => s.id), ['a', 'b', 'a']);
+  assert.deepEqual(w.sent[2].body, w.sent[0].body);
+  assert.equal(w.get('prompt').value, '');
 });
