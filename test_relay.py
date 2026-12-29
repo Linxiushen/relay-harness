@@ -1,14 +1,16 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from threading import Thread
+from threading import Event, Thread
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -94,6 +96,123 @@ class ApiTests(unittest.TestCase):
         self.assertEqual((done["id"], done["attempt"]), (failed["id"], 2))
         self.assertEqual([attempt for _, _, attempt in self.calls], [1, 2])
         self.assertEqual(request(self.base, retry, {"attempt": 1})[0], 409)
+
+    def test_worker_start_failure_preserves_send_and_retry(self):
+        def refused(path, payload):
+            before = request(self.base, self.path)
+            call_count = len(self.calls)
+            with patch("relay.Thread") as worker:
+                worker.return_value.start.side_effect = RuntimeError("can't start new thread")
+                for _ in range(4):
+                    self.assertEqual(request(self.base, path, payload)[0], 503)
+                self.assertEqual(worker.return_value.start.call_count, 4)
+            self.assertEqual(request(self.base, self.path), before)
+            self.assertEqual(len(self.calls), call_count)
+
+        send = self.path + "/turns"
+        payload = self.turn("recover", simulate_interruption=True)
+        refused(send, payload)
+        self.assertEqual(request(self.base, send, payload)[0], 202)
+        failed = self.wait_state("failed")
+        retry = f"{send}/{failed['id']}/retry"
+        refused(retry, {"attempt": 1})
+        self.assertEqual(request(self.base, retry, {"attempt": 1})[0], 202)
+        self.assertEqual(self.wait_state("done")["attempt"], 2)
+        self.assertEqual([a for _, _, a in self.calls], [1, 2])
+        self.assertEqual(self.calls[0][1], self.calls[1][1])
+
+    def test_commit_failure_prevents_dispatch_on_send_and_retry(self):
+        relay = self.http.relay
+        session_id = self.path.rsplit("/", 1)[1]
+        transaction = relay.transaction
+
+        @contextmanager
+        def reject_commit(*, write=False):
+            with transaction(write=write) as db:
+                yield db
+                if write:
+                    # The deferred FK violation makes SQLite reject the commit.
+                    db.execute("PRAGMA defer_foreign_keys=ON")
+                    db.execute("UPDATE turns SET session_id='missing' WHERE session_id=?", (session_id,))
+
+        def rejected(operation):
+            before = relay.session(session_id)
+            call_count = len(self.calls)
+            workers = []
+
+            def capture_thread(*args, **kwargs):
+                thread = Thread(*args, **kwargs)
+                workers.append(thread)
+                return thread
+
+            with patch.object(relay, "transaction", reject_commit), patch("relay.Thread", capture_thread):
+                for _ in range(4):
+                    with self.assertRaises(sqlite3.IntegrityError):
+                        operation()
+            self.assertEqual(len(workers), 4)
+            for thread in workers:
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            self.assertEqual(relay.session(session_id), before)
+            self.assertEqual(len(self.calls), call_count)
+
+        payload = self.turn("recover", simulate_interruption=True)
+        rejected(lambda: relay.send(session_id, payload))
+        turn_id = relay.send(session_id, payload)
+        self.wait_state("failed")
+        rejected(lambda: relay.retry(session_id, turn_id, {"attempt": 1}))
+        self.assertEqual(relay.retry(session_id, turn_id, {"attempt": 1}), turn_id)
+        self.assertEqual(self.wait_state("done")["attempt"], 2)
+        self.assertEqual([a for _, _, a in self.calls], [1, 2])
+        self.assertEqual(self.calls[0][1], self.calls[1][1])
+
+    def test_replay_and_conflict_when_all_workers_are_busy(self):
+        completed = self.turn("original")
+        done = request(self.base, self.path + "/turns", completed)
+        self.assertEqual(done[0], 202)
+        self.wait_state("done")
+
+        release = Event()
+        original_call = self.http.relay.call
+
+        def hold(*args, **kwargs):
+            if not release.wait(15):
+                raise RuntimeError("test worker timed out")
+            return original_call(*args, **kwargs)
+
+        active = []
+        self.http.relay.call = hold
+        try:
+            for index in range(4):
+                status, session = request(self.base, "/api/sessions", {})
+                self.assertEqual(status, 201)
+                path = f"/api/sessions/{session['id']}"
+                payload = self.turn("pending")
+                if index == 3:
+                    with ThreadPoolExecutor(max_workers=2) as executor:
+                        result, repeat = executor.map(lambda _: request(self.base, path + "/turns", payload), range(2))
+                    self.assertEqual(repeat, result)
+                else:
+                    result = request(self.base, path + "/turns", payload)
+                self.assertEqual(result[0], 202)
+                active.append((path, payload, result))
+
+            path, pending, accepted = active[0]
+            self.assertEqual(request(self.base, path + "/turns", pending), accepted)
+            self.assertEqual(request(self.base, self.path + "/turns", completed), done)
+            self.assertEqual(request(self.base, path + "/turns", {**pending, "prompt": "changed"})[0], 409)
+            new_turn = self.turn("new", done[1]["id"])
+            reply = request(self.base, self.path + "/turns", new_turn)
+            self.assertEqual(reply[0], 503)
+            self.assertEqual(len(request(self.base, self.path)[1]["turns"]), 1)
+        finally:
+            release.set()
+            for path, _, _ in active:
+                wait_until(lambda: request(self.base, path)[1]["turns"][0]["state"] == "done")
+        self.assertEqual(len(self.calls), 5)
+        self.assertEqual(request(self.base, self.path + "/turns", new_turn)[0], 202)
+        self.wait_state("done")
+        self.assertEqual(len(self.calls), 6)
 
     def test_cross_provider_sending_requires_current_explicit_consent(self):
         request(self.base, self.path + "/turns", self.turn("本地内容"))
