@@ -11,6 +11,7 @@ let registry = {};
 let busy = false;
 let poll = null;
 let requestIdentity = null;
+const drafts = new Map();
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
@@ -67,8 +68,7 @@ async function listSessions() {
     button.textContent = session.title;
     if (session.id === current?.id) button.setAttribute('aria-current', 'true');
     button.addEventListener('click', () => action(async () => {
-      await selectSession(session.id);
-      ui.model.value = latest() && registry[latest().model].available ? latest().model : 'demo';
+      await switchSession(session.id);
       highlight(session.id);
     }));
     button.dataset.id = session.id;
@@ -151,11 +151,26 @@ async function pollSession(id) {
   }
 }
 
-async function createSession() {
+async function switchSession(id, defaultModel = 'demo') {
+  const previous = current;
+  await selectSession(id);
+  if (previous?.id === id) return;
+
+  if (previous && ui.prompt.value) {
+    drafts.set(previous.id, {text: ui.prompt.value, model: ui.model.value, onlyPrompt: ui.onlyPrompt.checked});
+  }
+  const draft = drafts.get(id);
+  drafts.delete(id);
+  ui.prompt.value = draft?.text ?? '';
+  ui.onlyPrompt.checked = draft?.onlyPrompt ?? false;
+  const lastModel = latest()?.model;
+  ui.model.value = draft?.model ?? (registry[lastModel]?.available ? lastModel : defaultModel);
+}
+
+async function createSession({keepComposer = false} = {}) {
   const session = await api('/api/sessions', {});
-  ui.prompt.value = '';
-  ui.onlyPrompt.checked = false;
-  await selectSession(session.id);
+  if (keepComposer) await selectSession(session.id);
+  else await switchSession(session.id, ui.model.value);
   await listSessions();
 }
 
@@ -172,10 +187,7 @@ function confirmAction(title, explanation, button, shareChoices = false) {
 async function submit(simulate = false) {
   const prompt = ui.prompt.value.trim();
   if (!prompt) { status('请先输入问题。', true); return; }
-  if (!current) {
-    await createSession();
-    ui.prompt.value = prompt;
-  }
+  if (!current) await createSession({keepComposer: true});
   const session = current;
   const fingerprint = JSON.stringify([session.id, session.revision, ui.model.value, prompt, simulate, ui.onlyPrompt.checked]);
   if (requestIdentity?.fingerprint !== fingerprint) requestIdentity = {fingerprint, id: crypto.randomUUID()};
