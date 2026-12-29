@@ -9,7 +9,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Event, Thread
 from uuid import UUID, uuid4
 
 import providers
@@ -112,6 +112,8 @@ class Relay:
 
     def with_worker(self, prepare):
         reserved = False
+        ready = Event()
+        committed = None
 
         def reserve_worker():
             nonlocal reserved
@@ -119,14 +121,24 @@ class Relay:
                 raise InputError(503, "当前有四个请求在运行。请稍后再试。")
             reserved = True
 
+        def run_after_commit():
+            ready.wait()
+            if committed is not None:
+                self.run_turn(committed)
+
         try:
-            turn = prepare(reserve_worker)
-            if reserved:
-                Thread(target=self.run_turn, args=(turn,), daemon=True).start()
-        except BaseException:
-            if reserved:
+            # Starting inside the transaction lets a failed launch roll back the turn or retry.
+            with prepare(reserve_worker) as turn:
+                if reserved:
+                    try:
+                        Thread(target=run_after_commit, daemon=True).start()
+                    except RuntimeError as exc:
+                        raise InputError(503, "暂时无法启动请求，请稍后再试。") from exc
+            committed = turn
+        finally:
+            if reserved and committed is None:
                 self.slots.release()
-            raise
+            ready.set()
         return turn["id"]
 
     def send(self, session_id, body):
@@ -148,13 +160,15 @@ class Relay:
         prompt = prompt.strip()
         simulate = model == "demo" and body.get("simulate_interruption") is True
 
+        @contextmanager
         def prepare(reserve_worker):
             with self.transaction(write=True) as db:
                 old = db.execute("SELECT * FROM turns WHERE session_id=? AND request_id=?", (session_id, request_id)).fetchone()
                 if old:
                     if (old["model"], old["prompt"], old["context_mode"], bool(old["simulate"])) != (model, prompt, context_mode, simulate):
                         raise InputError(409, "这个请求编号已用于另一条消息。")
-                    return dict(old)
+                    yield dict(old)
+                    return
                 reserve_worker()
                 self.require_session(db, session_id)
                 previous = db.execute("SELECT id, state FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 1", (session_id,)).fetchone()
@@ -186,7 +200,7 @@ class Relay:
                 if not previous:
                     title = " ".join(prompt.split())[:36]
                     db.execute("UPDATE sessions SET title=? WHERE id=?", (title, session_id))
-                return dict(db.execute("SELECT * FROM turns WHERE id=?", (result.lastrowid,)).fetchone())
+                yield dict(db.execute("SELECT * FROM turns WHERE id=?", (result.lastrowid,)).fetchone())
 
         return self.with_worker(prepare)
 
@@ -195,6 +209,7 @@ class Relay:
         if type(attempt) is not int:
             raise InputError(400, "请求版本无效。")
 
+        @contextmanager
         def prepare(reserve_worker):
             reserve_worker()
             with self.transaction(write=True) as db:
@@ -204,7 +219,7 @@ class Relay:
                 if not providers.MODELS[row["model"]].available:
                     raise InputError(400, "此模型缺少 API 密钥。")
                 db.execute("UPDATE turns SET state='pending', attempt=attempt+1, error=NULL WHERE id=?", (turn_id,))
-                return {**row, "attempt": attempt + 1}
+                yield {**row, "attempt": attempt + 1}
 
         return self.with_worker(prepare)
 
