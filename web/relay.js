@@ -10,14 +10,15 @@ let current = null;
 let registry = {};
 let busy = false;
 let poll = null;
-let requestIdentity = null;
+let pendingSend = null;
+const drafts = new Map();
 
 async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
   });
   const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error), {details: result});
+  if (!response.ok) throw Object.assign(new Error(result.error), {status: response.status, details: result});
   return result;
 }
 
@@ -67,8 +68,7 @@ async function listSessions() {
     button.textContent = session.title;
     if (session.id === current?.id) button.setAttribute('aria-current', 'true');
     button.addEventListener('click', () => action(async () => {
-      await selectSession(session.id);
-      ui.model.value = latest() && registry[latest().model].available ? latest().model : 'demo';
+      await switchSession(session.id);
       highlight(session.id);
     }));
     button.dataset.id = session.id;
@@ -128,7 +128,11 @@ function render() {
 async function selectSession(id) {
   clearTimeout(poll);
   current = await api(`/api/sessions/${id}`);
-  localStorage.setItem('relay-session', id);
+  try {
+    localStorage.setItem('relay-session', id);
+  } catch {
+    // The session is already loaded even if its preference cannot be saved.
+  }
   render();
   if (latest()?.state === 'pending') poll = setTimeout(() => pollSession(id), 800);
 }
@@ -151,11 +155,27 @@ async function pollSession(id) {
   }
 }
 
-async function createSession() {
+async function switchSession(id, defaultModel = 'demo') {
+  const previous = current;
+  await selectSession(id);
+  if (previous?.id === id) return;
+
+  if (previous && ui.prompt.value) {
+    drafts.set(previous.id, {text: ui.prompt.value, model: ui.model.value, onlyPrompt: ui.onlyPrompt.checked, pendingSend});
+  }
+  const draft = drafts.get(id);
+  drafts.delete(id);
+  pendingSend = draft?.pendingSend ?? null;
+  ui.prompt.value = draft?.text ?? '';
+  ui.onlyPrompt.checked = draft?.onlyPrompt ?? false;
+  const lastModel = latest()?.model;
+  ui.model.value = draft?.model ?? (registry[lastModel]?.available ? lastModel : defaultModel);
+}
+
+async function createSession({keepComposer = false} = {}) {
   const session = await api('/api/sessions', {});
-  ui.prompt.value = '';
-  ui.onlyPrompt.checked = false;
-  await selectSession(session.id);
+  if (keepComposer) await selectSession(session.id);
+  else await switchSession(session.id, ui.model.value);
   await listSessions();
 }
 
@@ -172,38 +192,51 @@ function confirmAction(title, explanation, button, shareChoices = false) {
 async function submit(simulate = false) {
   const prompt = ui.prompt.value.trim();
   if (!prompt) { status('请先输入问题。', true); return; }
-  if (!current) {
-    await createSession();
-    ui.prompt.value = prompt;
-  }
+  if (!current) await createSession({keepComposer: true});
   const session = current;
-  const fingerprint = JSON.stringify([session.id, session.revision, ui.model.value, prompt, simulate, ui.onlyPrompt.checked]);
-  if (requestIdentity?.fingerprint !== fingerprint) requestIdentity = {fingerprint, id: crypto.randomUUID()};
-  const body = {
-    request_id: requestIdentity.id, revision: session.revision, model: ui.model.value, prompt,
-    context: ui.onlyPrompt.checked ? 'prompt' : 'recent', simulate_interruption: simulate
-  };
-  const path = `/api/sessions/${session.id}/turns`;
+  const fingerprint = JSON.stringify([session.id, ui.model.value, prompt, simulate, ui.onlyPrompt.checked]);
+  if (pendingSend?.fingerprint !== fingerprint) {
+    pendingSend = {fingerprint, body: {
+      request_id: crypto.randomUUID(), revision: session.revision, model: ui.model.value, prompt,
+      context: ui.onlyPrompt.checked ? 'prompt' : 'recent', simulate_interruption: simulate
+    }};
+  }
+  const {body} = pendingSend;
   try {
-    await api(path, body);
+    await postTurn(session.id, body);
   } catch (error) {
-    if (!error.details?.confirm_history_required) {
-      if (error.details) await selectSession(session.id);
-      throw error;
-    }
+    if (!error.details?.confirm_history_required) throw error;
     const model = registry[body.model];
     const answer = await confirmAction(
       `是否向 ${model.provider} 共享历史？`,
       `历史中有其他模型或本地演示生成的记录。选择共享后，最近 ${error.details.count} 轮完整问答和本条消息会发送给 ${model.provider}。`,
       '共享并发送', true
     );
-    if (answer === 'cancel') return;
-    await api(path, {...body, context: answer === 'prompt' ? 'prompt' : 'recent', confirm_history: answer === 'confirm'});
+    if (answer === 'cancel') {
+      pendingSend = null;
+      return;
+    }
+    body.context = answer === 'prompt' ? 'prompt' : 'recent';
+    body.confirm_history = answer === 'confirm';
+    await postTurn(session.id, body);
   }
-  requestIdentity = null;
+  pendingSend = null;
   ui.prompt.value = '';
   await selectSession(session.id);
   await listSessions();
+}
+
+async function postTurn(sessionId, body) {
+  try {
+    await api(`/api/sessions/${sessionId}/turns`, body);
+  } catch (error) {
+    if (error.details && !error.details.confirm_history_required) {
+      // A busy server can reject a replay before looking up the original request.
+      if (error.status === 409) pendingSend = null;
+      await selectSession(sessionId);
+    }
+    throw error;
+  }
 }
 
 async function recover(turn, command) {
@@ -243,7 +276,12 @@ action(async () => {
     ui.model.append(option);
   }
   const sessions = await listSessions();
-  const previous = localStorage.getItem('relay-session');
+  let previous;
+  try {
+    previous = localStorage.getItem('relay-session');
+  } catch {
+    // Storage may be disabled. Use the first session below.
+  }
   const session = sessions.find(item => item.id === previous) || sessions[0];
   if (session) {
     await selectSession(session.id);
