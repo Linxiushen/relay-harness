@@ -128,7 +128,11 @@ function render() {
 async function selectSession(id) {
   clearTimeout(poll);
   current = await api(`/api/sessions/${id}`);
-  localStorage.setItem('relay-session', id);
+  try {
+    localStorage.setItem('relay-session', id);
+  } catch {
+    // The session is already loaded even if its preference cannot be saved.
+  }
   render();
   if (latest()?.state === 'pending') poll = setTimeout(() => pollSession(id), 800);
 }
@@ -272,7 +276,12 @@ action(async () => {
     ui.model.append(option);
   }
   const sessions = await listSessions();
-  const previous = localStorage.getItem('relay-session');
+  let previous;
+  try {
+    previous = localStorage.getItem('relay-session');
+  } catch {
+    // Storage may be disabled. Use the first session below.
+  }
   const session = sessions.find(item => item.id === previous) || sessions[0];
   if (session) {
     await selectSession(session.id);

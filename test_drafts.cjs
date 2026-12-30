@@ -14,7 +14,7 @@ function element() {
   };
 }
 
-async function workspace(ids = ['a', 'b']) {
+async function workspace(ids = ['a', 'b'], getStorage = () => ({getItem() {}, setItem() {}})) {
   const elements = new Map();
   const get = id => {
     if (!elements.has(id)) elements.set(id, element());
@@ -57,7 +57,7 @@ async function workspace(ids = ['a', 'b']) {
   const settle = () => new Promise(resolve => setImmediate(resolve));
   vm.runInNewContext(readFileSync(join(__dirname, 'web', 'relay.js'), 'utf8'), {
     document: {getElementById: get, createElement: element}, fetch, crypto: require('node:crypto'),
-    localStorage: {getItem() {}, setItem() {}}, clearTimeout() {}, setTimeout() {}
+    get localStorage() { return getStorage(); }, clearTimeout() {}, setTimeout() {}
   });
   await settle();
   return {get, sent, fail, lostAck, replies, select: id => get('sessions').children.find(b => b.dataset.id === id).click(),
@@ -91,6 +91,43 @@ test('opening another conversation restores its own text, model and context choi
   await w.select('b');
   assert.equal(w.get('prompt').value, '');
 });
+
+test('remembers a successful switch when storage is available', async () => {
+  let saved = 'b';
+  const w = await workspace(['a', 'b'], () => ({
+    getItem() { return saved; },
+    setItem(key, value) { saved = value; }
+  }));
+  assert.equal(w.get('session-title').textContent, 'b');
+  await w.select('a');
+  assert.equal(saved, 'a');
+});
+
+for (const [failure, expected] of [['access', 'a'], ['read', 'a'], ['write', 'b']]) {
+  test(`a storage ${failure} error still allows switching and sending`, async () => {
+    const w = await workspace(['a', 'b'], () => {
+      if (failure === 'access') throw new Error('storage disabled');
+      return {
+        getItem() {
+          if (failure === 'read') throw new Error('storage unavailable');
+          return 'b';
+        },
+        setItem() {
+          if (failure === 'write') throw new Error('quota exceeded');
+        }
+      };
+    });
+    assert.equal(w.get('session-title').textContent, expected);
+    const target = expected === 'a' ? 'b' : 'a';
+    await w.select(target);
+    assert.equal(w.get('session-title').textContent, target);
+    w.get('prompt').value = 'Continue here';
+    w.get('model').value = 'demo';
+    await w.send();
+    assert.deepEqual(w.sent.map(s => [s.id, s.body.prompt]), [[target, 'Continue here']]);
+    assert.equal(w.get('status').textContent, '');
+  });
+}
 
 test('a lost history-choice acknowledgement can be retried after the server was busy', async () => {
   const w = await workspace();
@@ -143,6 +180,8 @@ test('a failed switch or reopening the current conversation preserves the compos
   w.get('only-prompt').checked = true;
   w.fail.add('/api/sessions/b');
   await w.select('b');
+  assert.equal(w.get('session-title').textContent, 'a');
+  assert.match(w.get('status').textContent, /暂时无法连接/);
   await w.select('a');
   assert.equal(w.get('prompt').value, 'Still editing');
   assert.equal(w.get('model').value, 'kimi');
