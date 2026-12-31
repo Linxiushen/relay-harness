@@ -263,6 +263,29 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual([turn["state"] for turn in session["turns"]], ["skipped", "done"])
 
+    def test_partial_reply_survives_a_failed_retry_until_a_complete_reply_arrives(self):
+        self.http.relay.call = providers.call
+        partial = "第一行\n第二"
+        choices = [("length", partial), ("content_filter", "不可显示"), ("stop", "完整回复")]
+        with patch("providers.build_opener") as opener:
+            post = opener.return_value.open
+            post.side_effect = [BytesIO(json.dumps({"choices": [{
+                "finish_reason": reason, "message": {"content": content, "reasoning_content": "不可显示"}
+            }]}).encode()) for reason, content in choices]
+            payload = self.turn("请列举", model="deepseek")
+            self.assertEqual(request(self.base, self.path + "/turns", payload)[0], 202)
+            failed = self.wait_state("failed")
+            self.assertEqual(failed["reply"], partial)
+            retry = f"{self.path}/turns/{failed['id']}/retry"
+            self.assertEqual(request(self.base, retry, {"attempt": 1})[0], 409)
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(request(self.base, retry, {"attempt": 1, "confirm_retry": True})[0], 202)
+            self.assertEqual(self.wait_state("failed")["reply"], partial)
+            self.assertEqual(request(self.base, retry, {"attempt": 2, "confirm_retry": True})[0], 202)
+            self.assertEqual(self.wait_state("done")["reply"], "完整回复")
+            sent = [json.loads(call.args[0].data)["messages"] for call in post.call_args_list]
+            self.assertEqual(sent, [[{"role": "user", "content": "请列举"}]] * 3)
+
 
 class RestartTest(unittest.TestCase):
     def test_cli_recovers_a_pending_turn_after_the_server_process_is_killed(self):
@@ -333,6 +356,15 @@ relay.main()
 
 
 class ProviderTests(unittest.TestCase):
+    def test_only_visible_text_from_a_length_limited_reply_can_be_preserved(self):
+        for reason, content in [("length", "  "), ("tool_calls", "前言"), ("content_filter", "片段")]:
+            with self.subTest(reason=reason), patch.dict(os.environ, DEEPSEEK_API_KEY="fixture"), patch("providers.build_opener") as opener:
+                response = {"choices": [{"finish_reason": reason, "message": {"content": content, "reasoning_content": "推理"}}]}
+                opener.return_value.open.return_value = BytesIO(json.dumps(response).encode())
+                with self.assertRaises(providers.ProviderError) as error:
+                    providers.call("deepseek", [{"role": "user", "content": "提问"}], 1)
+                self.assertIsNone(error.exception.partial_reply)
+
     def test_provider_wire_contract_and_reply_extraction(self):
         messages = [{"role": "user", "content": "你好"}]
         response = {"choices": [{"finish_reason": "stop", "message": {"content": " 你好 ", "reasoning_content": "private"}}]}

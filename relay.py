@@ -256,12 +256,13 @@ class Relay:
                                   simulate_interruption=bool(turn["simulate"]))
             except providers.ProviderError as exc:
                 error = str(exc)
+                reply = exc.partial_reply
             except Exception:
                 logging.exception("Provider adapter failed")
                 error = "模型请求失败，请稍后重试。"
             state = "failed" if error is not None else "done"
             with self.transaction(write=True) as db:
-                db.execute("UPDATE turns SET state=?, reply=?, error=?, context=? WHERE id=? AND state='pending' AND attempt=?",
+                db.execute("UPDATE turns SET state=?, reply=COALESCE(?, reply), error=?, context=? WHERE id=? AND state='pending' AND attempt=?",
                            (state, reply, error, turn["context"] if error else "[]", turn["id"], turn["attempt"]))
         finally:
             self.slots.release()

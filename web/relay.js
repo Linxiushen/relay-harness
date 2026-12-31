@@ -106,6 +106,9 @@ function render() {
     who.append(label);
     article.append(who);
     if (turn.state === 'done') article.append(paragraph('words', turn.reply));
+    if (turn.state !== 'done' && turn.reply) {
+      article.append(paragraph('speaker', '已保存的部分回复'), paragraph('words', turn.reply));
+    }
     if (turn.state === 'pending') article.append(paragraph('words', '正在等待回复…'));
     if (turn.state === 'skipped') article.append(paragraph('words', '已跳过。这条消息会留在本地记录中。'));
     if (turn.state === 'failed') {
