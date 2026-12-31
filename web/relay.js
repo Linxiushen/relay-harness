@@ -18,9 +18,15 @@ async function api(path, body) {
   const response = await fetch(path, body === undefined ? {} : {
     method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
   });
-  const result = await response.json();
-  if (!response.ok) throw Object.assign(new Error(result.error), {status: response.status, details: result});
-  return result;
+  if (response.ok) return response.json();
+  let details;
+  try {
+    details = await response.json();
+  } catch {
+    // A failed response can lose its body after the status has arrived.
+  }
+  const message = details?.error || `本地工作台返回 HTTP ${response.status}。`;
+  throw Object.assign(new Error(message), {status: response.status, details: details || {}});
 }
 
 function status(message = '', error = false) {
@@ -270,8 +276,19 @@ async function recover(turn, command) {
     const answer = await confirmAction('重新发送这条请求？', `Relay 会重新发送相同的内容给 ${provider}。上次请求可能已计费。`, '确认重试');
     if (answer !== 'confirm') return;
   }
-  await api(`/api/sessions/${session.id}/turns/${turn.id}/${command}`, {attempt: turn.attempt, confirm_retry: true});
+  let recoveryError;
+  try {
+    await api(`/api/sessions/${session.id}/turns/${turn.id}/${command}`, {attempt: turn.attempt, confirm_retry: true});
+  } catch (error) {
+    if (error.status !== undefined && error.status !== 409) throw error;
+    recoveryError = error;
+  }
   await selectSession(session.id);
+  if (recoveryError) {
+    const updated = current.turns.find(item => item.id === turn.id);
+    if (!updated || (updated.attempt === turn.attempt && updated.state === turn.state)) throw recoveryError;
+    status('已同步这条请求的最新状态。');
+  }
 }
 
 el('new').addEventListener('click', () => action(createSession));
