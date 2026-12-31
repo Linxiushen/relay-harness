@@ -35,14 +35,12 @@ Relay 将 API 密钥保留在服务进程的环境变量中。对话保存在本
 ## 验证范围
 
 ```sh
-python -B -m unittest -v test_relay
-node --test test_poll.cjs
+python -B -m unittest discover -v
+node --test test_drafts.cjs test_poll.cjs test_recovery.cjs test_stop_waiting.cjs
 ```
 
 测试通过本地 HTTP 验证跨模型确认、仅发当前消息、重复请求合并、失败后跳过，以及终止和重启进程后的手动恢复。模型适配器通过官方接口文档和本地替身测试确认请求形状。本阶段没有对真实供应商发起推理请求。
 
 此版本提供单人、单机的文字对话。持久化状态和扩展模型的代码分别位于 `relay.py` 和 `providers.py`。会话存储和发送状态机与界面分离，可作为后续增加受确认工具调用和工作流恢复的基础。
-
-运行 `python -B -m unittest -v test_stop_waiting` 验证停止等待的 HTTP 和重启行为，运行 `node --test test_stop_waiting.cjs` 验证界面控制器。
 
 采用 [MIT 许可证](LICENSE)。

@@ -285,7 +285,7 @@ async function postTurn(sessionId, body) {
     await api(`/api/sessions/${sessionId}/turns`, body);
   } catch (error) {
     if (error.details && !error.details.confirm_history_required) {
-      // A busy server can reject a replay before looking up the original request.
+      // A stale revision needs a fresh request. Keep the identity on a temporary failure.
       if (error.status === 409) pendingSend = null;
       await selectSession(sessionId);
     }

@@ -114,13 +114,23 @@ class StopWaitingTests(unittest.TestCase):
 
     def test_stopped_requests_hold_capacity_until_provider_exits(self):
         workers = []
+        stopped = []
         for index in range(4):
             prompt = f"blocked {index}"
             workers.append(self.block(prompt))
             path = new_session(self.base)
-            turn_id = self.send(path, message(prompt))
+            payload = message(prompt)
+            turn_id = self.send(path, payload)
             wait_until(lambda: self.blocked[prompt][1])
             self.assertEqual(request(self.base, f"{path}/turns/{turn_id}/stop", {"attempt": 1})[0], 200)
+            stopped.append((path, payload, turn_id))
+
+        # A client that lost its acknowledgement can still find the stopped turn at capacity.
+        for path, payload, turn_id in stopped:
+            self.assertEqual(self.send(path, payload), turn_id)
+            self.assertEqual(request(self.base, path + "/status"),
+                             (200, {"id": turn_id, "state": "stopped", "attempt": 1}))
+            self.assertEqual(len(self.blocked[payload["prompt"]][1]), 1)
         path = new_session(self.base)
         pending = message("after capacity returns")
         self.assertEqual(request(self.base, path + "/turns", pending)[0], 503)
