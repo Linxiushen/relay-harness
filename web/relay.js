@@ -91,6 +91,20 @@ function highlight(id) {
   }
 }
 
+async function stopWaiting(sessionId, turn) {
+  let stopError;
+  try {
+    await api(`/api/sessions/${sessionId}/turns/${turn.id}/stop`, {attempt: turn.attempt});
+  } catch (error) {
+    stopError = error;
+  }
+  await selectSession(sessionId);
+  if (stopError) {
+    const latestTurn = current.turns.find(item => item.id === turn.id);
+    if (!latestTurn || (latestTurn.state === 'pending' && latestTurn.attempt === turn.attempt)) throw stopError;
+  }
+}
+
 function paragraph(className, text) {
   const p = document.createElement('p');
   p.className = className;
@@ -130,6 +144,16 @@ function render() {
       }
       article.append(recovery);
     }
+    if (turn.state === 'pending') {
+      const sessionId = current.id;
+      const stop = document.createElement('button');
+      stop.type = 'button';
+      stop.textContent = '停止等待';
+      stop.addEventListener('click', () => action(() => stopWaiting(sessionId, turn)));
+      if (turn.model !== 'demo') article.append(paragraph('words', '停止等待后，模型服务可能继续处理并计费。'));
+      article.append(stop);
+    }
+    if (turn.state === 'stopped') article.append(paragraph('words', '已停止等待。本轮不会加入后续对话。'));
     ui.turns.append(article);
   }
   controls();

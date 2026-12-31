@@ -248,6 +248,19 @@ class Relay:
             self.failed_turn(db, session_id, turn_id, body.get("attempt"))
             db.execute("UPDATE turns SET state='skipped', error=NULL, context='[]' WHERE id=?", (turn_id,))
 
+    def stop(self, session_id, turn_id, body):
+        attempt = body.get("attempt")
+        if type(attempt) is not int or attempt < 1:
+            raise InputError(400, "请求版本无效。")
+        with self.transaction(write=True) as db:
+            row = db.execute("SELECT state, attempt FROM turns WHERE session_id=? AND id=?", (session_id, turn_id)).fetchone()
+            if row is None:
+                raise InputError(404, "找不到这个请求。")
+            if row["attempt"] != attempt or row["state"] not in ("pending", "stopped"):
+                raise InputError(409, "请求状态已更新，请先刷新会话。")
+            if row["state"] == "pending":
+                db.execute("UPDATE turns SET state='stopped', context='[]' WHERE id=?", (turn_id,))
+
     def run_turn(self, turn):
         try:
             error, reply = None, None
@@ -348,12 +361,15 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json(201, handler.create_session())
         elif match := re.fullmatch(r"/api/sessions/([0-9a-f]{32})/turns", self.path):
             self.send_json(202, {"id": handler.send(match[1], body)})
-        elif match := re.fullmatch(r"/api/sessions/([0-9a-f]{32})/turns/([1-9][0-9]{0,17})/(retry|skip)", self.path):
+        elif match := re.fullmatch(r"/api/sessions/([0-9a-f]{32})/turns/([1-9][0-9]{0,17})/(retry|skip|stop)", self.path):
             session_id, turn_id = match[1], int(match[2])
             if match[3] == "retry":
                 self.send_json(202, {"id": handler.retry(session_id, turn_id, body)})
             else:
-                handler.skip(session_id, turn_id, body)
+                if match[3] == "stop":
+                    handler.stop(session_id, turn_id, body)
+                else:
+                    handler.skip(session_id, turn_id, body)
                 self.send_json(200, {"id": turn_id})
         else:
             raise InputError(404, "没有找到这个接口。")
