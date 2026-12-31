@@ -232,6 +232,25 @@ class ApiTests(unittest.TestCase):
         self.wait_state("done")
         self.assertEqual([message["role"] for message in self.calls[-1][1]], ["user", "assistant", "user", "assistant", "user"])
 
+    def test_status_tracks_latest_turn_and_attempt_without_returning_history(self):
+        status_path = self.path + "/status"
+        self.assertEqual(request(self.base, status_path), (200, None))
+        self.assertEqual(request(self.base, f"/api/sessions/{uuid4().hex}/status")[0], 404)
+        payload = self.turn("中断后重试", simulate_interruption=True)
+        code, accepted = request(self.base, self.path + "/turns", payload)
+        self.assertEqual(code, 202)
+        self.wait_state("failed")
+        expected = {"id": accepted["id"], "state": "failed", "attempt": 1}
+        self.assertEqual(request(self.base, status_path), (200, expected))
+        retry = f"{self.path}/turns/{accepted['id']}/retry"
+        self.assertEqual(request(self.base, retry, {"attempt": 1})[0], 202)
+        self.wait_state("done")
+        self.assertEqual(request(self.base, status_path), (200, {**expected, "state": "done", "attempt": 2}))
+        code, following = request(self.base, self.path + "/turns", self.turn("下一条", revision=accepted["id"]))
+        self.assertEqual(code, 202)
+        self.wait_state("done")
+        self.assertEqual(request(self.base, status_path), (200, {"id": following["id"], "state": "done", "attempt": 1}))
+
     def test_skip_leaves_failed_prompt_out_of_future_context(self):
         request(self.base, self.path + "/turns", self.turn("中断记录", simulate_interruption=True))
         failed = self.wait_state("failed")

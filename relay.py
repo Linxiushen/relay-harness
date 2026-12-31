@@ -110,6 +110,15 @@ class Relay:
             )]
         return {**session, "turns": turns, "revision": turns[-1]["id"] if turns else 0}
 
+    def latest_turn_status(self, session_id):
+        with self.transaction() as db:
+            self.require_session(db, session_id)
+            row = db.execute(
+                "SELECT id, state, attempt FROM turns WHERE session_id=? ORDER BY id DESC LIMIT 1",
+                (session_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
     def with_worker(self, prepare):
         reserved = False
         ready = Event()
@@ -320,6 +329,8 @@ class WebHandler(BaseHTTPRequestHandler):
             self.send_json(200, handler.sessions())
         elif match := re.fullmatch(r"/api/sessions/([0-9a-f]{32})", self.path):
             self.send_json(200, handler.session(match[1]))
+        elif match := re.fullmatch(r"/api/sessions/([0-9a-f]{32})/status", self.path):
+            self.send_json(200, handler.latest_turn_status(match[1]))
         else:
             raise InputError(404, "没有找到这个页面。")
 
