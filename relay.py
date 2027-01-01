@@ -16,7 +16,9 @@ import providers
 
 WEB = Path(__file__).with_name("web")
 HISTORY_LIMIT = 8
-INTERRUPTED = "服务上次关闭前未确认回复。你的问题已保存，重试可能产生额外费用。"
+LEGACY_INTERRUPTED = "服务上次关闭前未确认回复。你的问题已保存，重试可能产生额外费用。"
+DEMO_INTERRUPTED = "工作台重启后，本地演示已中断。你的问题已保存，可以免费重试或跳过。"
+INTERRUPTED = "工作台重启后已停止等待回复。你的问题已保存。供应商可能仍在处理，Relay 无法确认上次请求是否完成或计费。重试会重新发送，可能再次计费。"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id TEXT PRIMARY KEY,
@@ -74,7 +76,11 @@ class Relay:
         self.slots = BoundedSemaphore(4)
         with self.transaction(write=True) as db:
             db.executescript(SCHEMA)
-            db.execute("UPDATE turns SET state='failed', error=? WHERE state='pending'", (INTERRUPTED,))
+            db.execute(
+                """UPDATE turns SET state='failed', error=CASE WHEN model='demo' THEN ? ELSE ? END
+                   WHERE state='pending' OR (state='failed' AND error=?)""",
+                (DEMO_INTERRUPTED, INTERRUPTED, LEGACY_INTERRUPTED),
+            )
 
     @contextmanager
     def transaction(self, *, write=False):

@@ -15,7 +15,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import providers
-from relay import INTERRUPTED, Relay, server
+from relay import Relay, server
 
 
 def request(base, path, payload=None):
@@ -127,6 +127,28 @@ class ApiTests(unittest.TestCase):
 
 
 class RestartTest(unittest.TestCase):
+    def test_restart_updates_legacy_interruption_messages_only_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            db = Path(directory) / "legacy.db"
+            relay = Relay(db)
+            session_id = relay.create_session()["id"]
+            old = "服务上次关闭前未确认回复。你的问题已保存，重试可能产生额外费用。"
+            with relay.transaction(write=True) as conn:
+                conn.executemany(
+                    """INSERT INTO turns(session_id, request_id, model, prompt, context_mode, context,
+                                         simulate, state, attempt, error)
+                       VALUES (?, ?, ?, '原问题', 'recent', '[]', 0, 'failed', 2, ?)""",
+                    [(session_id, uuid4().hex, model, error)
+                     for model, error in (("demo", old), ("deepseek", old), ("kimi", "普通错误"))],
+                )
+            recovered = Relay(db).session(session_id)
+            demo, remote, other = recovered["turns"]
+            self.assertIn("免费重试", demo["error"])
+            self.assertIn("是否完成或计费", remote["error"])
+            self.assertEqual(other["error"], "普通错误")
+            self.assertTrue(all(turn["state"] == "failed" and turn["attempt"] == 2 for turn in recovered["turns"]))
+            self.assertEqual(Relay(db).session(session_id), recovered)
+
     def test_cli_recovers_a_pending_turn_after_the_server_process_is_killed(self):
         cwd = Path(__file__).parent
         with tempfile.TemporaryDirectory() as directory:
@@ -136,39 +158,55 @@ from pathlib import Path
 from threading import Event
 import relay
 
-def wait_for_interrupt(*args, **kwargs):
-    Path('entered').touch()
+def wait_for_interrupt(model, *args, **kwargs):
+    Path('entered-' + model).touch()
     Event().wait()
 
 factory = relay.Relay
 relay.Relay = lambda db: factory(db, wait_for_interrupt)
 relay.main()
 """
-            env = {**os.environ, "PYTHONPATH": str(cwd.resolve())}
+            env = {**os.environ, "PYTHONPATH": str(cwd.resolve()), "DEEPSEEK_API_KEY": "fixture"}
+            turns = {}
             command = [sys.executable, "-B", "-c", mock, "--db", db, "--port", "0"]
             with subprocess.Popen(command, cwd=directory, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as old:
                 try:
                     base = self.wait_for_address(old)
-                    _, session = request(base, "/api/sessions", {})
-                    path = f"/api/sessions/{session['id']}"
-                    code, _ = request(base, path + "/turns", {"request_id": uuid4().hex, "revision": 0, "model": "demo", "prompt": "进程重启"})
-                    self.assertEqual(code, 202)
-                    wait_until((Path(directory) / "entered").is_file)
-                    self.assertEqual(request(base, path)[1]["turns"][0]["state"], "pending")
+                    for model in ("demo", "deepseek"):
+                        _, session = request(base, "/api/sessions", {})
+                        path = f"/api/sessions/{session['id']}"
+                        body = {"request_id": uuid4().hex, "revision": 0, "model": model, "prompt": "进程重启"}
+                        code, accepted = request(base, path + "/turns", body)
+                        self.assertEqual(code, 202)
+                        wait_until((Path(directory) / f"entered-{model}").is_file)
+                        self.assertEqual(request(base, path)[1]["turns"][0]["state"], "pending")
+                        turns[model] = path, body, accepted["id"]
                 finally:
                     old.kill()
                     old.wait(timeout=5)
 
             command = [sys.executable, "-B", str(cwd.resolve() / "relay.py"), "--db", db, "--port", "0"]
-            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as new:
+            env["DEEPSEEK_API_KEY"] = ""
+            with subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as new:
                 try:
                     base = self.wait_for_address(new)
-                    status, session = request(base, path)
-                    self.assertEqual(status, 200)
-                    turn = session["turns"][0]
-                    self.assertEqual((turn["state"], turn["error"], turn["attempt"], turn["prompt"]),
-                                     ("failed", INTERRUPTED, 1, "进程重启"))
-                    code, _ = request(base, f"{path}/turns/{turn['id']}/retry", {"attempt": 1})
+                    for model, (path, body, turn_id) in turns.items():
+                        with self.subTest(model=model):
+                            self.assertEqual(request(base, path + "/turns", body), (202, {"id": turn_id}))
+                            status, session = request(base, path)
+                            self.assertEqual(status, 200)
+                            (turn,) = session["turns"]
+                            self.assertEqual((turn["id"], turn["state"], turn["attempt"], turn["prompt"]),
+                                             (turn_id, "failed", 1, "进程重启"))
+                            if model == "demo":
+                                self.assertIn("免费重试", turn["error"])
+                            else:
+                                self.assertIn("是否完成或计费", turn["error"])
+                                self.assertIn("重新发送", turn["error"])
+                                self.assertEqual(request(base, f"{path}/turns/{turn_id}/retry", {"attempt": 1})[0], 409)
+
+                    path, _, turn_id = turns["demo"]
+                    code, _ = request(base, f"{path}/turns/{turn_id}/retry", {"attempt": 1})
                     self.assertEqual(code, 202)
 
                     def reply_arrives():
