@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -229,9 +230,18 @@ class Relay:
                 logging.exception("Provider adapter failed")
                 error = "模型请求失败，请稍后重试。"
             state = "failed" if error is not None else "done"
-            with self.transaction(write=True) as db:
-                db.execute("UPDATE turns SET state=?, reply=?, error=?, context=? WHERE id=? AND state='pending' AND attempt=?",
-                           (state, reply, error, turn["context"] if error else "[]", turn["id"], turn["attempt"]))
+            while True:
+                try:
+                    with self.transaction(write=True) as db:
+                        db.execute("UPDATE turns SET state=?, reply=?, error=?, context=? WHERE id=? AND state='pending' AND attempt=?",
+                                   (state, reply, error, turn["context"] if error else "[]", turn["id"], turn["attempt"]))
+                    break
+                except sqlite3.OperationalError as exc:
+                    # Extended busy codes share the same primary result code.
+                    if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                        raise
+                    # SQLite may return BUSY without waiting for the connection timeout.
+                    time.sleep(0.1)
         finally:
             self.slots.release()
 

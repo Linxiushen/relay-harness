@@ -1,15 +1,17 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
@@ -124,6 +126,72 @@ class ApiTests(unittest.TestCase):
         status, session = request(self.base, self.path)
         self.assertEqual(status, 200)
         self.assertEqual([turn["state"] for turn in session["turns"]], ["skipped", "done"])
+
+
+class ResultPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.provider = Mock(return_value="ready")
+        self.app = Relay(Path(directory.name) / "turns.db", self.provider)
+        self.session_id = self.app.create_session()["id"]
+        # Run the submitted worker synchronously so a transaction error reaches the test.
+        with patch("relay.Thread") as worker:
+            self.app.send(self.session_id, {"model": "demo", "prompt": "one", "revision": 0, "request_id": uuid4().hex})
+        self.turn, = worker.call_args.kwargs["args"]
+
+    def under_contention(self, *, lock, failures=1, changed_attempt=False):
+        connect = sqlite3.connect
+        transaction = self.app.transaction
+        busy = []
+        with closing(connect(self.app.database)) as holder:
+            holder.execute("BEGIN IMMEDIATE" if lock == "writer" else "BEGIN")
+            holder.execute("SELECT state FROM turns").fetchall()
+            if changed_attempt:
+                holder.execute("UPDATE turns SET attempt=2 WHERE id=?", (self.turn["id"],))
+
+            @contextmanager
+            def observe(*, write=False):
+                try:
+                    with transaction(write=write) as db:
+                        yield db
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        busy.append(exc.sqlite_errorcode)
+                        if len(busy) == failures:
+                            holder.commit()
+                    raise
+
+            # Exercise real BEGIN and COMMIT failures without waiting five seconds per lock.
+            def short_connect(path, timeout):
+                return connect(path, timeout=0.01)
+
+            with patch.object(self.app, "transaction", observe), patch("relay.sqlite3.connect", short_connect):
+                self.app.run_turn(self.turn)
+        self.provider.assert_called_once()
+        self.assertEqual(len(busy), failures)
+        return self.app.session(self.session_id)["turns"][0]
+
+    def test_writer_contention_preserves_one_completed_reply(self):
+        turn = self.under_contention(lock="writer", failures=3)
+        self.assertEqual((turn["state"], turn["attempt"], turn["reply"]), ("done", 1, "ready"))
+
+    def test_busy_commit_preserves_the_provider_failure(self):
+        self.provider.side_effect = providers.ProviderError("provider refused")
+        turn = self.under_contention(lock="reader")
+        self.assertEqual((turn["state"], turn["attempt"], turn["error"]), ("failed", 1, "provider refused"))
+
+    def test_released_writer_cannot_overwrite_a_new_attempt(self):
+        turn = self.under_contention(lock="writer", changed_attempt=True)
+        self.assertEqual((turn["state"], turn["attempt"], turn["reply"]), ("pending", 2, None))
+
+    def test_unrelated_storage_error_is_propagated(self):
+        with self.app.transaction(write=True) as db:
+            db.execute("CREATE TRIGGER fail_update BEFORE UPDATE ON turns BEGIN DELETE FROM missing_table; END")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "missing_table") as raised:
+            self.app.run_turn(self.turn)
+        self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_ERROR)
+        self.provider.assert_called_once()
 
 
 class RestartTest(unittest.TestCase):
