@@ -3,8 +3,11 @@
 import argparse
 import json
 import logging
+import os
 import re
 import sqlite3
+import tempfile
+import time
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,6 +45,20 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE INDEX IF NOT EXISTS turns_by_session ON turns(session_id, id);
 """
+FINISH_TURN = """
+UPDATE turns SET reply=COALESCE(:reply, reply), error=:error,
+    state=CASE WHEN :error IS NULL THEN 'done' ELSE 'failed' END,
+    context=CASE WHEN :error IS NULL THEN '[]' ELSE context END
+WHERE id=:id AND session_id=:session_id AND request_id=:request_id
+    AND attempt=:attempt AND state='pending'
+"""
+
+
+def discard_receipt(path):
+    try:
+        path.unlink(missing_ok=True)
+    except OSError as exc:
+        logging.warning("Could not remove result receipt %s: %s", path, exc)
 
 
 class InputError(Exception):
@@ -71,20 +88,79 @@ def instance_lock(database):
 
 class Relay:
     def __init__(self, database, call=providers.call):
-        self.database = database
+        self.database = Path(database)
+        self.results = self.database.with_name(self.database.name + ".results")
         self.call = call
         self.slots = BoundedSemaphore(4)
         with self.transaction(write=True) as db:
             db.executescript(SCHEMA)
+            # executescript commits the initial transaction before running the schema.
+            db.execute("BEGIN IMMEDIATE")
+            receipts = self.restore_results(db)
             db.execute(
                 """UPDATE turns SET state='failed', error=CASE WHEN model='demo' THEN ? ELSE ? END
                    WHERE state='pending' OR (state='failed' AND error=?)""",
                 (DEMO_INTERRUPTED, INTERRUPTED, LEGACY_INTERRUPTED),
             )
+        for path in receipts:
+            discard_receipt(path)
+
+    def restore_results(self, db):
+        try:
+            entries = list(self.results.iterdir())
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            logging.warning("Could not read result directory %s: %s", self.results, exc)
+            return []
+        receipts = []
+        for path in entries:
+            if not path.name.startswith("relay-result-") or path.suffix not in (".json", ".tmp"):
+                continue
+            if path.suffix == ".json":
+                try:
+                    with path.open(encoding="utf-8") as stream:
+                        result = json.load(stream)
+                    if not isinstance(result, dict):
+                        raise ValueError("expected a result object")
+                    for key in ("id", "attempt"):
+                        if type(result[key]) is not int or not 0 < result[key] < 2**63:
+                            raise ValueError(f"invalid {key}")
+                    for key in ("session_id", "request_id"):
+                        if not isinstance(result[key], str):
+                            raise ValueError(f"invalid {key}")
+                    reply, error = result["reply"], result["error"]
+                    if reply is None and error is None:
+                        raise ValueError("missing reply and error")
+                    if any(value is not None and not isinstance(value, str) for value in (reply, error)):
+                        raise ValueError("expected text for reply and error")
+                    db.execute(FINISH_TURN, result)
+                except (OSError, ValueError, KeyError, RecursionError) as exc:
+                    logging.warning("Could not restore result receipt %s: %s", path, exc)
+                    continue
+            receipts.append(path)
+        return receipts
+
+    def save_result(self, result):
+        self.results.mkdir(mode=0o700, exist_ok=True)
+        stream = tempfile.NamedTemporaryFile(dir=self.results, prefix="relay-result-", suffix=".tmp",
+                                             mode="w", encoding="utf-8", delete=False)
+        temporary = Path(stream.name)
+        path = self.results / f"relay-result-{uuid4().hex}.json"
+        try:
+            with stream:
+                json.dump(result, stream, ensure_ascii=False)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        except BaseException:
+            discard_receipt(temporary)
+            raise
+        return path
 
     @contextmanager
-    def transaction(self, *, write=False):
-        with closing(sqlite3.connect(self.database, timeout=5)) as db, db:
+    def transaction(self, *, write=False, timeout=5):
+        with closing(sqlite3.connect(self.database, timeout=timeout)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
@@ -279,10 +355,29 @@ class Relay:
             except Exception:
                 logging.exception("Provider adapter failed")
                 error = "模型请求失败，请稍后重试。"
-            state = "failed" if error is not None else "done"
-            with self.transaction(write=True) as db:
-                db.execute("UPDATE turns SET state=?, reply=COALESCE(?, reply), error=?, context=? WHERE id=? AND state='pending' AND attempt=?",
-                           (state, reply, error, turn["context"] if error else "[]", turn["id"], turn["attempt"]))
+            result = {key: turn[key] for key in ("id", "session_id", "request_id", "attempt")}
+            result.update(reply=reply, error=error)
+            receipt = None
+            timeout = 0  # Save a contended result before waiting on SQLite's busy handler.
+            while True:
+                try:
+                    with self.transaction(write=True, timeout=timeout) as db:
+                        db.execute(FINISH_TURN, result)
+                    break
+                except sqlite3.OperationalError as exc:
+                    # Extended busy codes share the same primary result code.
+                    if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                        raise
+                    if timeout == 0:
+                        try:
+                            receipt = self.save_result(result)
+                        except OSError as write_error:
+                            logging.warning("Keeping result in memory after receipt write failed: %s", write_error)
+                        timeout = 5
+                    # SQLite may return BUSY without waiting for the connection timeout.
+                    time.sleep(0.1)
+            if receipt is not None:
+                discard_receipt(receipt)
         finally:
             self.slots.release()
 

@@ -7,17 +7,17 @@ import tempfile
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from io import BytesIO
 from pathlib import Path
 from threading import Event, Thread
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import providers
-from relay import Relay, server
+from relay import DEMO_INTERRUPTED, Relay, server
 
 
 def request(base, path, payload=None):
@@ -285,6 +285,203 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(self.wait_state("done")["reply"], "完整回复")
             sent = [json.loads(call.args[0].data)["messages"] for call in post.call_args_list]
             self.assertEqual(sent, [[{"role": "user", "content": "请列举"}]] * 3)
+
+
+class ResultPersistenceTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.provider = Mock(return_value="ready")
+        self.app = Relay(Path(directory.name) / "turns.db", self.provider)
+        self.session_id = self.app.create_session()["id"]
+        self.turn = self.prepare_turn(self.session_id, "one")
+
+    def prepare_turn(self, session_id, prompt):
+        # Exercise terminal writes synchronously while retaining real admission and storage.
+        with patch("relay.Thread"):
+            turn_id = self.app.send(session_id, {"model": "demo", "prompt": prompt, "revision": 0,
+                                                 "request_id": uuid4().hex})
+        with self.app.transaction() as db:
+            return dict(db.execute("SELECT * FROM turns WHERE id=?", (turn_id,)).fetchone())
+
+    def under_contention(self, *, lock, failures=1, changed_attempt=False):
+        connect = sqlite3.connect
+        transaction = self.app.transaction
+        busy = []
+        with closing(connect(self.app.database)) as holder:
+            holder.execute("BEGIN IMMEDIATE" if lock == "writer" else "BEGIN")
+            holder.execute("SELECT state FROM turns").fetchall()
+            if changed_attempt:
+                holder.execute("UPDATE turns SET attempt=2 WHERE id=?", (self.turn["id"],))
+
+            @contextmanager
+            def observe(*, write=False, timeout=5):
+                try:
+                    with transaction(write=write, timeout=timeout) as db:
+                        yield db
+                except sqlite3.OperationalError as exc:
+                    if exc.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                        busy.append(exc.sqlite_errorcode)
+                        if len(busy) == failures:
+                            holder.commit()
+                    raise
+
+            # Exercise real BEGIN and COMMIT failures without waiting five seconds per lock.
+            def short_connect(path, timeout):
+                return connect(path, timeout=0.01)
+
+            with patch.object(self.app, "transaction", observe), patch("relay.sqlite3.connect", short_connect):
+                self.app.run_turn(self.turn)
+        self.provider.assert_called_once()
+        self.assertEqual(len(busy), failures)
+        return self.app.session(self.session_id)["turns"][0]
+
+    def test_writer_contention_preserves_one_completed_reply(self):
+        turn = self.under_contention(lock="writer", failures=3)
+        self.assertEqual((turn["state"], turn["attempt"], turn["reply"]), ("done", 1, "ready"))
+
+    def test_busy_commit_preserves_the_provider_failure(self):
+        self.provider.side_effect = providers.ProviderError("provider refused")
+        turn = self.under_contention(lock="reader")
+        self.assertEqual((turn["state"], turn["attempt"], turn["error"]), ("failed", 1, "provider refused"))
+
+    def test_released_writer_cannot_overwrite_a_new_attempt(self):
+        turn = self.under_contention(lock="writer", changed_attempt=True)
+        self.assertEqual((turn["state"], turn["attempt"], turn["reply"]), ("pending", 2, None))
+
+    def interrupt_after_busy(self, turn, lock="writer"):
+        with closing(sqlite3.connect(self.app.database)) as holder:
+            holder.execute("BEGIN IMMEDIATE" if lock == "writer" else "BEGIN")
+            holder.execute("SELECT state FROM turns").fetchall()
+            with patch("relay.time.sleep", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.app.run_turn(turn)
+
+    def test_restart_restores_both_contended_results_without_calling_provider(self):
+        other = self.app.create_session()["id"]
+        second = self.prepare_turn(other, "two")
+        self.interrupt_after_busy(self.turn)
+        self.provider.side_effect = providers.ProviderError("provider refused")
+        self.interrupt_after_busy(second, lock="reader")
+
+        receipts = list(self.app.results.glob("*.json"))
+        self.assertEqual(len(receipts), 2)
+        for path in receipts:
+            self.assertEqual(set(json.loads(path.read_text(encoding="utf-8"))),
+                             {"id", "session_id", "request_id", "attempt", "reply", "error"})
+        for _ in range(2):
+            reopened = Relay(self.app.database, self.provider)
+            with reopened.transaction() as db:
+                rows = db.execute("SELECT state, reply, error, context, attempt FROM turns ORDER BY id").fetchall()
+                self.assertEqual([tuple(row) for row in rows], [
+                    ("done", "ready", None, "[]", 1),
+                    ("failed", None, "provider refused", second["context"], 1),
+                ])
+        self.assertEqual(self.provider.call_count, 2)
+        self.assertEqual(list(self.app.results.iterdir()), [])
+
+    def test_restart_preserves_partial_reply_and_failure_reason(self):
+        self.provider.side_effect = providers.ProviderError("response length limit", partial_reply="visible answer")
+        self.interrupt_after_busy(self.turn)
+        for _ in range(2):
+            reopened = Relay(self.app.database, self.provider)
+            record, = reopened.session(self.session_id)["turns"]
+            self.assertEqual((record["state"], record["attempt"], record["reply"], record["error"]),
+                             ("failed", 1, "visible answer", "response length limit"))
+        self.provider.assert_called_once()
+        self.assertEqual(list(self.app.results.iterdir()), [])
+
+    def test_stop_before_restart_discards_late_partial_reply(self):
+        self.provider.side_effect = providers.ProviderError("response length limit", partial_reply="late text")
+        self.interrupt_after_busy(self.turn)
+        self.app.stop(self.session_id, self.turn["id"], {"attempt": 1})
+        reopened = Relay(self.app.database, self.provider)
+        record, = reopened.session(self.session_id)["turns"]
+        self.assertEqual((record["state"], record["reply"], record["error"]), ("stopped", None, None))
+        self.provider.assert_called_once()
+        self.assertEqual(list(self.app.results.iterdir()), [])
+
+    def test_recovery_matches_the_session_request_turn_and_attempt(self):
+        self.interrupt_after_busy(self.turn)
+        receipt, = self.app.results.glob("*.json")
+        result = json.loads(receipt.read_text(encoding="utf-8"))
+        receipt.unlink()
+        for key in ("session_id", "request_id", "id", "attempt"):
+            stale = {**result, key: uuid4().hex if key.endswith("_id") else result[key] + 1}
+            self.app.save_result(stale)
+        temp = self.app.results / "relay-result-unfinished.tmp"
+        temp.write_bytes(b"{")
+        reopened = Relay(self.app.database, self.provider)
+        turn, = reopened.session(self.session_id)["turns"]
+        self.assertEqual((turn["state"], turn["error"], turn["reply"]), ("failed", DEMO_INTERRUPTED, None))
+        self.assertEqual(list(self.app.results.iterdir()), [])
+        self.provider.assert_called_once()
+
+    def test_leftover_receipt_cannot_replace_a_terminal_result(self):
+        self.interrupt_after_busy(self.turn)
+        with self.app.transaction(write=True) as db:
+            db.execute("UPDATE turns SET state='done', reply='committed', context='[]' WHERE id=?", (self.turn["id"],))
+        reopened = Relay(self.app.database, self.provider)
+        turn, = reopened.session(self.session_id)["turns"]
+        self.assertEqual(turn["reply"], "committed")
+        self.assertEqual(list(self.app.results.iterdir()), [])
+
+    def test_failed_recovery_transaction_leaves_receipt_available_for_reopen(self):
+        self.interrupt_after_busy(self.turn)
+        receipt, = self.app.results.glob("*.json")
+        with self.app.transaction(write=True) as db:
+            db.execute("CREATE TRIGGER stop_restore BEFORE UPDATE ON turns BEGIN SELECT RAISE(ABORT, 'stop'); END")
+        with self.assertRaisesRegex(sqlite3.IntegrityError, "stop"):
+            Relay(self.app.database, self.provider)
+        self.assertTrue(receipt.is_file())
+        with self.app.transaction(write=True) as db:
+            db.execute("DROP TRIGGER stop_restore")
+        reopened = Relay(self.app.database, self.provider)
+        self.assertEqual(reopened.session(self.session_id)["turns"][0]["reply"], "ready")
+        self.assertFalse(receipt.exists())
+
+    def test_bad_receipts_do_not_block_valid_results(self):
+        self.interrupt_after_busy(self.turn)
+        valid, = self.app.results.glob("*.json")
+        payload = json.loads(valid.read_text(encoding="utf-8"))
+        invalid = ["{", "{}", json.dumps({**payload, "reply": None, "error": None}),
+                   json.dumps({**payload, "reply": [], "error": "cut short"}), json.dumps({**payload, "error": 1}),
+                   json.dumps({**payload, "attempt": []})]
+        invalid_paths = []
+        for number, content in enumerate(invalid):
+            path = self.app.results / f"relay-result-bad-{number}.json"
+            path.write_text(content, encoding="utf-8")
+            invalid_paths.append(path)
+        with self.assertLogs(level="WARNING") as logs:
+            reopened = Relay(self.app.database, self.provider)
+        self.assertEqual(set(self.app.results.iterdir()), set(invalid_paths))
+        for path in invalid_paths:
+            self.assertIn(str(path), "\n".join(logs.output))
+        turn, = reopened.session(self.session_id)["turns"]
+        self.assertEqual((turn["state"], turn["reply"]), ("done", "ready"))
+        self.provider.assert_called_once()
+
+    def test_unusable_receipt_directory_allows_in_memory_retry_and_restart(self):
+        self.app.results.write_text("occupied", encoding="utf-8")
+        with self.assertLogs(level="WARNING") as write_logs:
+            turn = self.under_contention(lock="writer")
+        self.assertEqual((turn["state"], turn["reply"]), ("done", "ready"))
+        self.assertIn("receipt write failed", "\n".join(write_logs.output))
+        with self.assertLogs(level="WARNING") as read_logs:
+            reopened = Relay(self.app.database, self.provider)
+        self.assertIn(str(self.app.results), "\n".join(read_logs.output))
+        self.assertEqual(reopened.session(self.session_id)["turns"], [turn])
+
+    def test_uncontended_result_creates_no_receipt_directory(self):
+        self.app.run_turn(self.turn)
+        self.assertFalse(self.app.results.exists())
+
+    def test_unrelated_storage_error_is_propagated(self):
+        with self.app.transaction(write=True) as db:
+            db.execute("CREATE TRIGGER fail_update BEFORE UPDATE ON turns BEGIN DELETE FROM missing_table; END")
+        with self.assertRaisesRegex(sqlite3.OperationalError, "missing_table") as raised:
+            self.app.run_turn(self.turn)
+        self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_ERROR)
+        self.provider.assert_called_once()
 
 
 class RestartTest(unittest.TestCase):
