@@ -422,12 +422,19 @@ class WebHandler(BaseHTTPRequestHandler):
             raise InputError(400, "请求必须是 JSON 对象。")
         return value
 
-    def do_GET(self):
+    def handle_api(self, action):
         try:
             self.local_request()
-            self.get()
+            action()
         except InputError as exc:
             self.send_json(exc.status, exc.body)
+        except sqlite3.OperationalError as exc:
+            if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) != sqlite3.SQLITE_BUSY:
+                raise
+            self.send_json(503, {"error": "本地数据库正忙，请稍后重试。"})
+
+    def do_GET(self):
+        self.handle_api(self.get)
 
     def get(self):
         handler = self.server.relay
@@ -450,13 +457,10 @@ class WebHandler(BaseHTTPRequestHandler):
             raise InputError(404, "没有找到这个页面。")
 
     def do_POST(self):
-        try:
-            self.local_request()
-            self.post(self.body())
-        except InputError as exc:
-            self.send_json(exc.status, exc.body)
+        self.handle_api(self.post)
 
-    def post(self, body):
+    def post(self):
+        body = self.body()
         handler = self.server.relay
         if self.path == "/api/sessions":
             self.send_json(201, handler.create_session())

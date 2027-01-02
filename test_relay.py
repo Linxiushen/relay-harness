@@ -17,7 +17,7 @@ from urllib.request import Request, urlopen
 from uuid import uuid4
 
 import providers
-from relay import DEMO_INTERRUPTED, Relay, server
+from relay import DEMO_INTERRUPTED, Relay, WebHandler, server
 
 
 def request(base, path, payload=None):
@@ -81,6 +81,34 @@ class ApiTests(unittest.TestCase):
             return turn if turn["state"] == state else None
 
         return wait_until(poll)
+
+    def test_database_busy_returns_retryable_errors_without_admitting_a_turn(self):
+        payload = self.turn("retry after the database is available")
+        connect = sqlite3.connect
+        with closing(connect(self.http.relay.database)) as writer:
+            writer.execute("BEGIN EXCLUSIVE")
+            # Exercise real lock errors without waiting for the production timeout.
+            with patch("relay.sqlite3.connect", side_effect=lambda path, timeout: connect(path, timeout=0)):
+                for route, body in [(self.path + "/status", None), (self.path + "/turns", payload)]:
+                    status, response = request(self.base, route, body)
+                    self.assertEqual(status, 503)
+                    self.assertIn("数据库", response["error"])
+            self.assertEqual(writer.execute("SELECT COUNT(*) FROM turns").fetchone()[0], 0)
+            writer.rollback()
+        self.assertEqual(self.calls, [])
+        sent = request(self.base, self.path + "/turns", payload)
+        self.assertEqual(sent[0], 202)
+        self.assertEqual(request(self.base, self.path + "/turns", payload), sent)
+        self.wait_state("done")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unrelated_sql_error_is_not_reported_as_database_busy(self):
+        handler = Mock(spec=WebHandler)
+        with closing(sqlite3.connect(":memory:")) as db:
+            with self.assertRaises(sqlite3.OperationalError) as failure:
+                WebHandler.handle_api(handler, lambda: db.execute("SELECT * FROM missing_table"))
+        self.assertEqual(failure.exception.sqlite_errorcode, sqlite3.SQLITE_ERROR)
+        handler.send_json.assert_not_called()
 
     def test_demo_can_retry_without_duplicate_turn(self):
         payload = self.turn("中文问题", simulate_interruption=True)
